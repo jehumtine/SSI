@@ -1,10 +1,12 @@
 import hashlib
 import json
 import os
-from typing import List, Dict, Tuple
+import time
+from typing import Any, List, Dict, Optional, Tuple
 import secrets
 import pickle
 from merkle_tree import MerkleTree
+from selective_disclosure import SelectiveDisclosure, AttributeProof, DisclosureVerification
 
 
 class ZKMerkleIdentity:
@@ -26,17 +28,20 @@ class ZKMerkleIdentity:
         """
         salt = self._generate_salt()
 
-        # If specific attributes are provided, only commit to those
+        def get_nested(doc, dotted):
+            for part in dotted.split('.'):
+                doc = doc.get(part) if isinstance(doc, dict) else None
+            return doc
+
         if attributes:
-            filtered_doc = {k: document[k] for k in attributes if k in document}
+            # Flatten the document for selected attributes
+            filtered_doc = {k: get_nested(document, k) for k in attributes}
         else:
             filtered_doc = document
 
-        # Convert document to bytes and combine with salt
         doc_bytes = json.dumps(filtered_doc, sort_keys=True).encode('utf-8')
         commitment = hashlib.sha256(doc_bytes + salt).digest()
 
-        # Store salt for this commitment
         commitment_hex = commitment.hex()
         self.salt_cache[commitment_hex] = {
             "salt": salt,
@@ -44,6 +49,77 @@ class ZKMerkleIdentity:
         }
 
         return commitment, {"salt": salt.hex(), "attributes": attributes if attributes else list(document.keys())}
+    
+    def _create_attribute_commitment(self, attribute: str, value: Any, salt: Optional[bytes] = None) -> AttributeProof:
+        """Create a commitment for a single attribute"""
+        if salt is None:
+            salt = self._generate_salt()
+        
+        value_bytes = json.dumps(value, sort_keys=True).encode('utf-8')
+        commitment = hashlib.sha256(value_bytes + salt).digest()
+        
+        return AttributeProof(
+            value=str(value),
+            salt=salt.hex(),
+            commitment=commitment.hex()
+        )
+    
+    def prepare_selective_disclosure(self, document_id: str, attributes: List[str]) -> SelectiveDisclosure:
+        if not self.merkle_tree:
+            raise ValueError("No identity has been created yet")
+
+        # Find the document commitment
+        doc_commitment = None
+        for commit_hex, data in self.salt_cache.items():
+            if data.get("document_id") == document_id:
+                doc_commitment = commit_hex
+                break
+
+        if not doc_commitment:
+            raise ValueError(f"Document {document_id} not found")
+
+        # Get the original salt
+        salt = self.salt_cache[doc_commitment]["salt"]
+        # Get the original document
+        doc = self.documents[document_id]
+
+        # Prepare the filtered document for disclosure
+        def get_nested(doc, dotted):
+            for part in dotted.split('.'):
+                doc = doc.get(part) if isinstance(doc, dict) else None
+            return doc
+
+        filtered_doc = {k: get_nested(doc, k) for k in attributes}
+
+        # Recompute the commitment for the filtered document
+        doc_bytes = json.dumps(filtered_doc, sort_keys=True).encode('utf-8')
+        commitment = hashlib.sha256(doc_bytes + salt).digest()
+
+        # Get the Merkle proof for the original commitment
+        merkle_proof = self.merkle_tree.get_proof(bytes.fromhex(doc_commitment))
+
+        # --- FIX: Wrap each value in AttributeProof ---
+        disclosed_attributes = {
+            k: AttributeProof(
+                value=str(v),
+                salt=salt.hex(),
+                commitment=commitment.hex()
+            )
+            for k, v in filtered_doc.items()
+        }
+
+        return SelectiveDisclosure(
+            document_id=document_id,
+            disclosed_attributes=disclosed_attributes,
+            salt=salt.hex(),
+            commitment=commitment.hex(),
+            merkle_proof={
+                "path_elements": [p["data"].hex() for p in merkle_proof],
+                "path_indices": [1 if p["position"] == "right" else 0 for p in merkle_proof],
+            },
+            merkle_root=self.get_merkle_root(),
+            timestamp=int(time.time())
+        )
 
     def create_identity(self, documents: List[Dict], selective_attributes: Dict = None) -> Dict:
         """
@@ -53,6 +129,7 @@ class ZKMerkleIdentity:
         """
         commitments = []
         commitment_data = {}
+        self.documents = {}  
 
         for i, doc in enumerate(documents):
             # Get attributes to commit to for this document
@@ -71,6 +148,9 @@ class ZKMerkleIdentity:
                 "salt": data["salt"],
                 "attributes": data["attributes"]
             }
+            self.salt_cache[commitment.hex()]["document_id"] = doc_id
+            self.documents[doc_id] = doc  # <-- store the document
+
 
         # Create Merkle tree with commitments
         self.merkle_tree = MerkleTree(commitments)
@@ -296,3 +376,71 @@ class ZKMerkleIdentity:
         if not self.merkle_tree:
             raise ValueError("No identity has been created yet")
         return self.merkle_tree.get_root().hex()
+    
+    def verify_selective_disclosure(self, disclosure: SelectiveDisclosure) -> DisclosureVerification:
+        """
+        Verify a selective disclosure package.
+        """
+        errors = []
+        verified_attributes = {}
+
+        try:
+            # 1. Verify Merkle root exists
+            if not self.merkle_tree:
+                raise ValueError("No identity has been created yet")
+
+            # 2. Check if the Merkle root matches
+            if disclosure.merkle_root != self.get_merkle_root():
+                raise ValueError("Merkle root mismatch")
+
+            # --- FIX: Extract .value from AttributeProofs ---
+            attribute_values = {
+                k: (v.value if hasattr(v, "value") else v)
+                for k, v in disclosure.disclosed_attributes.items()
+            }
+
+            # 3. Recompute the commitment from the disclosed attributes and salt
+            doc_bytes = json.dumps(attribute_values, sort_keys=True).encode('utf-8')
+            salt = bytes.fromhex(disclosure.salt)
+            calculated_commitment = hashlib.sha256(doc_bytes + salt).digest().hex()
+
+            # 4. Verify the commitment matches
+            if calculated_commitment != disclosure.commitment:
+                raise ValueError("Commitment mismatch for disclosed attributes")
+
+            # 5. Verify the Merkle proof
+            if not disclosure.merkle_proof:
+                raise ValueError("Missing Merkle proof")
+
+            binary_proof = []
+            for i, elem in enumerate(disclosure.merkle_proof["path_elements"]):
+                position = "right" if disclosure.merkle_proof["path_indices"][i] == 1 else "left"
+                binary_proof.append({
+                    "data": bytes.fromhex(elem),
+                    "position": position
+                })
+
+            # Verify Merkle path
+            current = bytes.fromhex(disclosure.commitment)
+            for step in binary_proof:
+                sibling = step["data"]
+                if step["position"] == "left":
+                    current = hashlib.sha256(sibling + current).digest()
+                else:
+                    current = hashlib.sha256(current + sibling).digest()
+
+            if current.hex() != disclosure.merkle_root:
+                raise ValueError("Invalid Merkle proof for disclosed attributes")
+
+            # If we get here, all attributes are verified
+            verified_attributes = attribute_values
+
+        except Exception as e:
+            errors.append(str(e))
+
+        return DisclosureVerification(
+            is_valid=len(errors) == 0,
+            verified_attributes=verified_attributes,
+            merkle_root=disclosure.merkle_root,
+            errors=errors if errors else None
+        )

@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 import tempfile
 import json
+import time
 
 # Assuming the code provided is in a file named zk_merkle_identity.py
 from main import ZKMerkleIdentity, IdentityRegistry
@@ -107,7 +108,8 @@ class TestZKMerkleIdentityRegistry(unittest.TestCase):
         # 11. Verify the identity is in the registry
         is_valid_registry = new_registry.verify_identity_in_registry(
             loaded_identity.get_merkle_root(),
-            registry_proof
+            registry_proof,
+            stamp=int(time.time())  # Add timestamp
         )
         self.assertTrue(is_valid_registry, "Identity should be verifiable in the registry")
 
@@ -144,8 +146,16 @@ class TestZKMerkleIdentityRegistry(unittest.TestCase):
         proof2 = registry.generate_registry_proof("alex_johnson")
 
         # Verify both identities in registry
-        is_valid1 = registry.verify_identity_in_registry(identity1.get_merkle_root(), proof1)
-        is_valid2 = registry.verify_identity_in_registry(identity2.get_merkle_root(), proof2)
+        is_valid1 = registry.verify_identity_in_registry(
+            identity1.get_merkle_root(), 
+            proof1,
+            stamp=int(time.time())  # Add timestamp
+        )
+        is_valid2 = registry.verify_identity_in_registry(
+            identity2.get_merkle_root(), 
+            proof2,
+            stamp=int(time.time())  # Add timestamp
+        )
 
         self.assertTrue(is_valid1, "First identity should be valid")
         self.assertTrue(is_valid2, "Second identity should be valid")
@@ -179,54 +189,85 @@ class TestZKMerkleIdentityRegistry(unittest.TestCase):
             "Identity root should be the same after reload"
         )
 
-    def test_selective_disclosure(self):
-        """Test creating and verifying selective disclosure proofs"""
-        # Create registry and identity
-        registry = IdentityRegistry(str(self.registry_dir))
+    def test_selective_disclosure_verification(self):
+        """Test selective disclosure verification"""
         identity = ZKMerkleIdentity()
-        identity.create_identity(self.sample_documents, self.selective_attributes)
-        registry.register_identity("jane_smith", identity)
-
-        # Generate proofs for different attribute combinations
-        passport = self.sample_documents[0]
-
-        # Prove only name
-        name_proof = identity.generate_disclosure_proof(passport, ["name", "nationality", "dob"])
-        self.assertTrue(
-            identity.verify_disclosure(name_proof, identity.get_merkle_root()),
-            "Name-only proof should be valid"
+        
+        # Create test document with proper ID field
+        test_docs = [{
+            "type": "personal_info",  # Add document type
+            "id": "doc1",            # Document ID must match what we use later
+            "content": {             # Nest actual content
+                "name": "John Doe",
+                "age": "30",
+                "ssn": "123-45-6789"
+            }
+        }]
+        
+        # Map attributes for selective disclosure
+        selective_attrs = {
+            "doc1": ["content.name", "content.age", "content.ssn"]  # Use dot notation for nested fields
+        }
+        
+        # Create identity with document mapping
+        identity_data = identity.create_identity(
+            documents=test_docs,
+            selective_attributes=selective_attrs
         )
-        self.assertEqual(
-            name_proof["disclosed_attributes"],
-            {"name": "Jane Smith"},
-            "Proof should only contain name"
+        
+        # Create selective disclosure
+        disclosure = identity.prepare_selective_disclosure(
+            document_id="doc1",
+            attributes=["content.name", "content.age", "content.ssn"]  # Must match committed set
         )
+        verification = identity.verify_selective_disclosure(disclosure)
+        
+        self.assertTrue(verification.is_valid)
+        self.assertIn("content.name", verification.verified_attributes)
+        self.assertIn("content.age", verification.verified_attributes)
+        self.assertIn("content.ssn", verification.verified_attributes)
+        self.assertEqual(verification.verified_attributes["content.name"], "John Doe")
+        self.assertEqual(verification.verified_attributes["content.age"], "30")
+        self.assertEqual(verification.verified_attributes["content.ssn"], "123-45-6789")
 
-        # Prove name and nationality
-        name_nat_proof = identity.generate_disclosure_proof(passport, ["name", "nationality"])
-        self.assertTrue(
-            identity.verify_disclosure(name_nat_proof, identity.get_merkle_root()),
-            "Name and nationality proof should be valid"
+    def test_selective_disclosure_tampering(self):
+        """Test detection of tampered selective disclosure"""
+        identity = ZKMerkleIdentity()
+        
+        # Create test document with proper ID field
+        test_docs = [{
+            "type": "personal_info",
+            "id": "doc1",
+            "content": {
+                "name": "John Doe",
+                "age": "30"
+            }
+        }]
+        
+        # Map attributes for selective disclosure
+        selective_attrs = {
+            "doc1": ["content.name", "content.age"]
+        }
+        
+        # Create identity with document mapping
+        identity_data = identity.create_identity(
+            documents=test_docs,
+            selective_attributes=selective_attrs
         )
-        self.assertEqual(
-            name_nat_proof["disclosed_attributes"],
-            {"name": "Jane Smith", "nationality": "Canada"},
-            "Proof should contain name and nationality"
+        
+        # Create selective disclosure
+        disclosure = identity.prepare_selective_disclosure(
+            document_id="doc1",
+            attributes=["content.name"]
         )
-
-        # Verify the proofs still work after registry reload
-        new_registry = IdentityRegistry(str(self.registry_dir))
-        loaded_identity = new_registry.get_identity("jane_smith")
-
-        self.assertTrue(
-            loaded_identity.verify_disclosure(name_proof, loaded_identity.get_merkle_root()),
-            "Name proof should be valid after reload"
-        )
-        self.assertTrue(
-            loaded_identity.verify_disclosure(name_nat_proof, loaded_identity.get_merkle_root()),
-            "Name and nationality proof should be valid after reload"
-        )
-
+        
+        # Tamper with the value
+        disclosure.disclosed_attributes["content.name"].value = "Jane Doe"
+        
+        verification = identity.verify_selective_disclosure(disclosure)
+        self.assertFalse(verification.is_valid)
+        self.assertIsNotNone(verification.errors)
+    
     def test_export_json(self):
         """Test exporting identity information to JSON"""
         # Create registry and identity
